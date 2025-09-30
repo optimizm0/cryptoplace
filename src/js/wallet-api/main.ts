@@ -661,16 +661,283 @@ function BufferToHex(buffer: Buffer): string {
 
 
 /*
-  async sendPixels(pixels: any): Promise<any> {
-        if (!this.isConnected()) return Promise.reject("Wallet is not connected")
+    _utxoToAssets(utxo: TransactionUnspentOutput): Asset[] {
+        let value: any = utxo.output().amount()
+        const assets = [];
+        assets.push({ unit: 'lovelace', quantity: value.coin().to_str() });
+        if (value.multiasset()) {
+            const multiAssets = value.multiasset().keys();
+            for (let j = 0; j < multiAssets.len(); j++) {
+                const policy = multiAssets.get(j);
+                const policyAssets = value.multiasset().get(policy);
+                const assetNames = policyAssets.keys();
+                for (let k = 0; k < assetNames.len(); k++) {
+                    const policyAsset = assetNames.get(k);
+                    const quantity = policyAssets.get(policyAsset);
+                    const asset =
+                        Buffer.from(
+                            policy.to_bytes()
+                        ).toString('hex') + "." +
+                        Buffer.from(
+                            policyAsset.name()
+                        ).toString('ascii')
 
-        return this.send({
-            address: process.env.NETWORK == "testnet" ? process.env.WALLET_ADDR_TESTNET : process.env.WALLET_ADDR_MAINNET,
-            amount: pixels.length * 0.1,
-            metadata: {
-                pixels: this._parsePixels(pixels),
-            },
-            metadataLabel: "982541024549416",
-        })
+
+                    assets.push({
+                        unit: asset,
+                        quantity: quantity.to_str(),
+                    });
+                }
+            }
+        }
+        return assets;
     }
+
+    _txBuilder({ PaymentAddress, Utxos, Outputs, ProtocolParameter, Metadata = null, MetadataLabel = '721', Delegation = null }: {
+        PaymentAddress: string
+        Utxos: any,
+        Outputs: TransactionOutputs,
+        ProtocolParameter: any,
+        Metadata?: any,
+        MetadataLabel?: string,
+        Delegation?: {
+            stakeKeyHash: string,
+            poolHex: string,
+            delegation: {
+                active: boolean,
+                rewards: string,
+                poolId: string
+            }
+        } | null
+    }): Uint8Array {
+        const MULTIASSET_SIZE = 5000;
+        const VALUE_SIZE = 5000;
+        const totalAssets = 0
+        this.CoinSelection.setLoader(this.S)
+        this.CoinSelection.setProtocolParameters(
+            ProtocolParameter.minUtxo.toString(),
+            ProtocolParameter.linearFee.minFeeA.toString(),
+            ProtocolParameter.linearFee.minFeeB.toString(),
+            ProtocolParameter.maxTxSize.toString()
+        )
+        const selection = this.CoinSelection.randomImprove(
+            Utxos,
+            Outputs,
+            20 + totalAssets,
+            //ProtocolParameter.minUtxo.to_str()
+        )
+        const inputs = selection.input;
+        const txBuilder = this.S.TransactionBuilder.new(
+            this.S.LinearFee.new(
+                this.S.BigNum.from_str(ProtocolParameter.linearFee.minFeeA),
+                this.S.BigNum.from_str(ProtocolParameter.linearFee.minFeeB)
+            ),
+            this.S.BigNum.from_str(ProtocolParameter.minUtxo.toString()),
+            this.S.BigNum.from_str(ProtocolParameter.poolDeposit.toString()),
+            this.S.BigNum.from_str(ProtocolParameter.keyDeposit.toString()),
+            MULTIASSET_SIZE,
+            MULTIASSET_SIZE
+        );
+
+        for (let i = 0; i < inputs.length; i++) {
+            const utxo = inputs[i];
+            txBuilder.add_input(
+                utxo.output().address(),
+                utxo.input(),
+                utxo.output().amount()
+            );
+        }
+
+        if (Delegation) {
+            let certificates = this.S.Certificates.new();
+            if (!Delegation.delegation.active) {
+                certificates.add(
+                    this.S.Certificate.new_stake_registration(
+                        this.S.StakeRegistration.new(
+                            this.S.StakeCredential.from_keyhash(
+                                this.S.Ed25519KeyHash.from_bytes(
+                                    Buffer.from(Delegation.stakeKeyHash, 'hex')
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+
+            let poolKeyHash = Delegation.poolHex
+            certificates.add(
+                this.S.Certificate.new_stake_delegation(
+                    this.S.StakeDelegation.new(
+                        this.S.StakeCredential.from_keyhash(
+                            this.S.Ed25519KeyHash.from_bytes(
+                                Buffer.from(Delegation.stakeKeyHash, 'hex')
+                            )
+                        ),
+                        this.S.Ed25519KeyHash.from_bytes(
+                            Buffer.from(poolKeyHash, 'hex')
+                        )
+                    )
+                )
+            );
+            txBuilder.set_certs(certificates)
+        }
+
+
+        let AUXILIARY_DATA
+        if (Metadata) {
+            let METADATA = this.S.GeneralTransactionMetadata.new()
+            METADATA.insert(
+                this.S.BigNum.from_str(MetadataLabel),
+                this.S.encode_json_str_to_metadatum(
+                    JSON.stringify(Metadata),
+                    0
+                )
+            )
+            AUXILIARY_DATA = this.S.AuxiliaryData.new()
+            AUXILIARY_DATA.set_metadata(METADATA)
+            //const auxiliaryDataHash = this.Shash_auxiliary_data(AUXILIARY_DATA)
+            txBuilder.set_auxiliary_data(AUXILIARY_DATA)
+        }
+
+        for (let i = 0; i < Outputs.len(); i++) {
+            txBuilder.add_output(Outputs.get(i))
+        }
+
+
+        const change = selection.change;
+        const changeMultiAssets = change.multiasset();
+        // check if change value is too big for single output
+        if (changeMultiAssets && change.to_bytes().length * 2 > VALUE_SIZE) {
+            const partialChange = this.S.Value.new(
+                this.S.BigNum.from_str('0')
+            );
+
+            const partialMultiAssets = this.S.MultiAsset.new();
+            const policies = changeMultiAssets.keys();
+            const makeSplit = () => {
+                for (let j = 0; j < changeMultiAssets.len(); j++) {
+                    const policy = policies.get(j);
+                    const policyAssets = changeMultiAssets.get(policy);
+                    const assetNames = policyAssets.keys();
+                    const assets = this.S.Assets.new();
+                    for (let k = 0; k < assetNames.len(); k++) {
+                        const policyAsset = assetNames.get(k);
+                        const quantity = policyAssets.get(policyAsset);
+                        assets.insert(policyAsset, quantity);
+                        //check size
+                        const checkMultiAssets = this.S.MultiAsset.from_bytes(
+                            partialMultiAssets.to_bytes()
+                        );
+                        checkMultiAssets.insert(policy, assets);
+                        const checkValue = this.S.Value.new(
+                            this.S.BigNum.from_str('0')
+                        );
+                        checkValue.set_multiasset(checkMultiAssets);
+                        if (
+                            checkValue.to_bytes().length * 2 >=
+                            VALUE_SIZE
+                        ) {
+                            partialMultiAssets.insert(policy, assets);
+                            return;
+                        }
+                    }
+                    partialMultiAssets.insert(policy, assets);
+                }
+            };
+
+            makeSplit();
+            partialChange.set_multiasset(partialMultiAssets);
+
+            const minAda = this.S.min_ada_required(
+                partialChange,
+                this.S.BigNum.from_str(ProtocolParameter.minUtxo)
+            );
+            partialChange.set_coin(minAda);
+
+            txBuilder.add_output(
+                this.S.TransactionOutput.new(
+                    this.S.Address.from_bech32(PaymentAddress),
+                    partialChange
+                )
+            );
+        }
+        txBuilder.add_change_if_needed(
+            this.S.Address.from_bech32(PaymentAddress)
+        );
+        const transaction = this.S.Transaction.new(
+            txBuilder.build(),
+            this.S.TransactionWitnessSet.new(),
+            AUXILIARY_DATA
+        )
+
+        const size = transaction.to_bytes().length * 2;
+        if (size > ProtocolParameter.maxTxSize) throw ERROR.TX_TOO_BIG;
+
+        return transaction.to_bytes()
+    }
+
+    async _signSubmitTx(transactionRaw: Uint8Array): Promise<string> {
+        let transaction = this.S.Transaction.from_bytes(transactionRaw)
+        const witneses = await this.walletFull.signTx(
+            Buffer.from(
+                transaction.to_bytes()
+            ).toString('hex')
+        )
+
+        const signedTx = this.S.Transaction.new(
+            transaction.body(),
+            this.S.TransactionWitnessSet.from_bytes(
+                Buffer.from(
+                    witneses,
+                    "hex"
+                )
+            ),
+            transaction.auxiliary_data()
+        )
+
+        const txhash = await this.walletFull.submitTx(
+            Buffer.from(
+                signedTx.to_bytes()
+            ).toString('hex')
+        )
+        return txhash
+
+    }
+
+    async _getProtocolParameter(): Promise<any> {
+        let data = await fetch("/protocolparams.json"); // first step
+        return await data.json()
+
+    }
+}
+
+//////////////////////////////////////////////////
+//Auxiliary
+
+function AsciiToBuffer(string: string): Buffer {
+    return Buffer.from(string, "ascii")
+}
+
+function HexToBuffer(string: string): Buffer {
+    return Buffer.from(string, "hex")
+}
+
+function AsciiToHex(string: string): string {
+    return AsciiToBuffer(string).toString('hex')
+}
+
+function HexToAscii(string: string): string {
+    return HexToBuffer(string).toString("ascii")
+}
+
+function BufferToAscii(buffer: Buffer): string {
+    return buffer.toString('ascii')
+}
+
+function BufferToHex(buffer: Buffer): string {
+    return buffer.toString("hex")
+}
+
+
+
 */ 
