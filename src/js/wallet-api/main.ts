@@ -100,6 +100,8 @@ export class Wallet {
         })
     }
 
+
+
     // If we have been previously authorized, we directly get the full api
     async checkConnect(): Promise<void> {
         if (await this.isEnabled()) {
@@ -656,3 +658,19 @@ function BufferToAscii(buffer: Buffer): string {
 function BufferToHex(buffer: Buffer): string {
     return buffer.toString("hex")
 }
+
+
+/*
+  async sendPixels(pixels: any): Promise<any> {
+        if (!this.isConnected()) return Promise.reject("Wallet is not connected")
+
+        return this.send({
+            address: process.env.NETWORK == "testnet" ? process.env.WALLET_ADDR_TESTNET : process.env.WALLET_ADDR_MAINNET,
+            amount: pixels.length * 0.1,
+            metadata: {
+                pixels: this._parsePixels(pixels),
+            },
+            metadataLabel: "982541024549416",
+        })
+    }
+*/ 
